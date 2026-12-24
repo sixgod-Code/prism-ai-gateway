@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Prism AI Gateway — Admin Console</title>
+<style>
+  :root { --bg:#0b0f17; --card:#131a26; --border:#232f45; --text:#e6edf7; --muted:#8fa1bd; --accent:#4f8cff; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); display:flex; min-height:100vh; }
+  aside { width:220px; background:var(--card); border-right:1px solid var(--border); padding:20px 14px; display:flex; flex-direction:column; gap:8px; }
+  aside h1 { font-size:16px; margin-bottom:14px; letter-spacing:.4px; }
+  aside button { background:transparent; border:1px solid transparent; color:var(--muted); text-align:left; padding:10px 12px; border-radius:8px; cursor:pointer; font-size:14px; }
+  aside button.active, aside button:hover { background:#1b2538; color:var(--text); border-color:var(--border); }
+  main { flex:1; padding:24px 28px; max-width:1200px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:14px; margin-bottom:20px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; }
+  .kpi-val { font-size:26px; font-weight:700; margin-top:6px; }
+  .muted { color:var(--muted); font-size:12px; }
+  table { width:100%; border-collapse:collapse; margin-top:12px; font-size:13px; }
+  th, td { padding:10px; border-bottom:1px solid var(--border); text-align:left; }
+  th { color:var(--muted); font-weight:600; }
+  input, select, textarea { background:#0e1420; border:1px solid var(--border); color:var(--text); padding:8px 10px; border-radius:8px; font-size:13px; }
+  .btn { background:var(--accent); color:#fff; border:none; padding:8px 14px; border-radius:8px; cursor:pointer; font-size:13px; font-weight:600; }
+  .btn.sec { background:#1e293b; border:1px solid var(--border); }
+  .btn.danger { background:var(--err); }
+  .pill { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; }
+  .pill.ok { background:rgba(34,197,94,.16); color:var(--ok); }
+  .pill.warn { background:rgba(245,158,11,.16); color:var(--warn); }
+  .pill.err { background:rgba(239,68,68,.16); color:var(--err); }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin:10px 0; }
+  .hidden { display:none !important; }
+  pre { background:#080c13; border:1px solid var(--border); padding:12px; border-radius:8px; overflow:auto; font-size:12px; max-height:280px; }
+</style>
+</head>
+<body>
+<aside>
+  <h1>Prism AI Gateway</h1>
+  <button class="active" onclick="showTab('overview',this)">Overview</button>
+  <button onclick="showTab('channels',this)">Upstream Channels</button>
+  <button onclick="showTab('aliases',this)">Model Aliases</button>
+  <button onclick="showTab('keys',this)">Virtual Keys &amp; Budgets</button>
+  <button onclick="showTab('logs',this)">Logs &amp; Playground</button>
+  <div style="margin-top:auto">
+    <button class="sec" style="width:100%" onclick="promptToken()">Set Admin Token</button>
+  </div>
+</aside>
+<main>
+  <div id="authBanner" class="card" style="margin-bottom:16px">
+    <div class="row">
+      <span class="muted">Admin Token:</span>
+      <input id="admTok" type="password" placeholder="Enter PRISM_ADMIN_TOKEN" style="min-width:280px" />
+      <button class="btn" onclick="saveToken()">Connect</button>
+      <span id="connStatus" class="muted"></span>
+    </div>
+  </div>
+
+  <section id="tab-overview">
+    <div class="grid">
+      <div class="card"><div class="muted">24h Spend (USD)</div><div class="kpi-val" id="kSpend">$0.00</div></div>
+      <div class="card"><div class="muted">24h Requests</div><div class="kpi-val" id="kReqs">0</div></div>
+      <div class="card"><div class="muted">Success Rate</div><div class="kpi-val" id="kRate">-</div></div>
+      <div class="card"><div class="muted">Avg Latency</div><div class="kpi-val" id="kLat">-</div></div>
+    </div>
+    <div class="card">
+      <div class="row"><strong>Live Gateway Summary</strong><button class="btn sec" onclick="refreshAll()">Refresh</button></div>
+      <pre id="rawStats">Connect with PRISM_ADMIN_TOKEN to inspect live metrics.</pre>
+    </div>
+  </section>
+
+  <section id="tab-channels" class="hidden">
+    <div class="card">
+      <div class="row"><strong>Upstream Channels</strong><button class="btn" onclick="probeAll()">Probe All</button></div>
+      <div class="row">
+        <input id="chName" placeholder="Name (e.g. openai-main)" />
+        <input id="chUrl" placeholder="Base URL (https://api.openai.com/v1)" style="min-width:240px" />
+        <input id="chKey" type="password" placeholder="Upstream API Key" />
+        <input id="chModels" placeholder="Models comma-sep (gpt-4o,gpt-5.6-sol)" style="min-width:220px" />
+        <input id="chPrio" type="number" value="10" style="width:75px" title="Priority" />
+        <button class="btn" onclick="addChannel()">+ Add Channel</button>
+      </div>
+      <table><thead><tr><th>ID</th><th>Name</th><th>Models</th><th>Priority</th><th>Status</th><th>Latency</th><th>Actions</th></tr></thead><tbody id="chBody"></tbody></table>
+    </div>
+  </section>
+
+  <section id="tab-aliases" class="hidden">
+    <div class="card">
+      <strong>Model Alias Fallback Chains</strong>
+      <div class="row">
+        <input id="alName" placeholder="Alias (e.g. smart-default)" />
+        <input id="alTargets" placeholder="Ordered targets (gpt-5.6-sol,gpt-6.3-astra)" style="min-width:300px" />
+        <button class="btn" onclick="addAlias()">Save Alias</button>
+      </div>
+      <table><thead><tr><th>Alias</th><th>Fallback Chain</th><th>Enabled</th><th>Actions</th></tr></thead><tbody id="alBody"></tbody></table>
+    </div>
+  </section>
+
+  <section id="tab-keys" class="hidden">
+    <div class="card">
+      <strong>Virtual API Keys &amp; Plain-USD Budget Caps</strong>
+      <div class="row">
+        <input id="vkName" placeholder="Key name (e.g. cursor-dev)" />
+        <input id="vkDaily" type="number" step="0.5" value="5" style="width:110px" placeholder="Daily $" />
+        <input id="vkMonthly" type="number" step="1" value="50" style="width:110px" placeholder="Monthly $" />
+        <input id="vkRpm" type="number" value="60" style="width:90px" placeholder="RPM" />
+        <button class="btn" onclick="createKey()">+ Create sk-prism Key</button>
+      </div>
+      <div id="newKeyBox" class="hidden card" style="margin:10px 0;border-color:var(--ok)"></div>
+      <table><thead><tr><th>ID</th><th>Name</th><th>Prefix</th><th>Daily Cap</th><th>Monthly Cap</th><th>RPM</th><th>Actions</th></tr></thead><tbody id="vkBody"></tbody></table>
+    </div>
+  </section>
+
+  <section id="tab-logs" class="hidden">
+    <div class="card" style="margin-bottom:16px">
+      <strong>Live Chat Playground</strong>
+      <div class="row">
+        <input id="pgKey" placeholder="Virtual Key (sk-prism-...)" style="min-width:260px" />
+        <input id="pgModel" placeholder="Model or Alias" value="smart-default" />
+        <input id="pgMsg" placeholder="Prompt" value="Say hello in 5 words" style="min-width:260px" />
+        <button class="btn" onclick="runPlayground()">Send</button>
+      </div>
+      <pre id="pgOut"></pre>
+    </div>
+    <div class="card">
+      <div class="row"><strong>Recent Request Logs</strong><button class="btn sec" onclick="loadLogs()">Reload</button></div>
+      <table><thead><tr><th>Time</th><th>Model</th><th>Actual</th><th>Status</th><th>Latency</th><th>Tokens</th><th>Cost ($)</th></tr></thead><tbody id="logBody"></tbody></table>
+    </div>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+function tok(){ return sessionStorage.getItem('prism_adm') || ''; }
+function hdr(){ return {'Content-Type':'application/json','X-Admin-Token':tok()}; }
+function promptToken(){ $('admTok').focus(); }
+function saveToken(){ sessionStorage.setItem('prism_adm', $('admTok').value.trim()); refreshAll(); }
+function showTab(name, btn){
+  document.querySelectorAll('main section').forEach(s => s.classList.add('hidden'));
+  $('tab-'+name).classList.remove('hidden');
+  document.querySelectorAll('aside button').forEach(b => b.classList.remove('active'));
+  if(btn) btn.classList.add('active');
+}
+async function api(path, opts={}){
+  const r = await fetch(path, {...opts, headers:{...hdr(), ...(opts.headers||{})}});
+  const txt = await r.text();
+  let data = null; try { data = JSON.parse(txt); } catch { data = txt; }
+  if(!r.ok) throw new Error(typeof data === 'object' ? JSON.stringify(data) : data);
+  return data;
+}
+async function refreshAll(){
+  if(!tok()) return;
+  try {
+    const st = await api('/admin/api/stats');
+    $('connStatus').textContent = 'Connected';
+    $('connStatus').style.color = '#22c55e';
+    $('rawStats').textContent = JSON.stringify(st, null, 2);
+    const spend = st.today_spend_usd ?? st.spend_24h_usd ?? st.total_cost_usd ?? 0;
+    const reqs  = st.requests_24h ?? st.total_requests ?? 0;
+    $('kSpend').textContent = '$' + Number(spend).toFixed(4);
+    $('kReqs').textContent  = reqs;
+    $('kRate').textContent  = (st.success_rate != null ? (Number(st.success_rate)*100).toFixed(1)+'%' : (st.success_rate_pct != null ? Number(st.success_rate_pct).toFixed(1)+'%' : '-'));
+    $('kLat').textContent   = (st.avg_latency_ms != null ? Math.round(st.avg_latency_ms)+' ms' : (st.p50_latency_ms != null ? Math.round(st.p50_latency_ms)+' ms' : '-'));
+    await Promise.all([loadChannels(), loadAliases(), loadKeys(), loadLogs()]);
+  } catch(e){
+    $('connStatus').textContent = 'Error: ' + e.message;
+    $('connStatus').style.color = '#ef4444';
+  }
+}
+async function loadChannels(){
+  const list = await api('/admin/api/channels');
+  const arr = Array.isArray(list) ? list : (list.channels || list.data || []);
+  $('chBody').innerHTML = arr.map(c => `<tr>
+    <td>${c.id}</td><td>${c.name}</td><td>${Array.isArray(c.models)?c.models.join(', '):(c.models_json||'')}</td>
+    <td>${c.priority??10}</td><td><span class="pill ok">${c.last_status||'ready'}</span></td><td>${c.last_latency_ms||'-'} ms</td>
+    <td><button class="btn sec" onclick="probeOne(${c.id})">Probe</button> <button class="btn danger" onclick="delCh(${c.id})">Del</button></td>
+  </tr>`).join('');
+}
+async function addChannel(){
+  const models = $('chModels').value.split(',').map(s=>s.trim()).filter(Boolean);
+  await api('/admin/api/channels', {method:'POST', body:JSON.stringify({name:$('chName').value.trim(), base_url:$('chUrl').value.trim(), api_key:$('chKey').value.trim(), models, priority:Number($('chPrio').value||10)})});
+  loadChannels();
+}
+async function probeOne(id){ await api('/admin/api/channels/'+id+'/probe',{method:'POST'}); loadChannels(); }
+async function probeAll(){ await api('/admin/api/channels/probe-all',{method:'POST'}); loadChannels(); }
+async function delCh(id){ await api('/admin/api/channels/'+id,{method:'DELETE'}); loadChannels(); }
+async function loadAliases(){
+  const list = await api('/admin/api/aliases');
+  const arr = Array.isArray(list) ? list : (list.aliases || list.data || []);
+  $('alBody').innerHTML = arr.map(a => `<tr><td>${a.alias_name||a.name}</td><td>${Array.isArray(a.target_models)?a.target_models.join(' → '):(a.target_models_json||'')}</td><td>${a.enabled!==0?'Yes':'No'}</td><td><button class="btn danger" onclick="delAl('${a.alias_name||a.name}')">Del</button></td></tr>`).join('');
+}
+async function addAlias(){
+  const target_models = $('alTargets').value.split(',').map(s=>s.trim()).filter(Boolean);
+  await api('/admin/api/aliases', {method:'POST', body:JSON.stringify({alias_name:$('alName').value.trim(), target_models, enabled:true})});
+  loadAliases();
+}
+async function delAl(name){ await api('/admin/api/aliases/'+encodeURIComponent(name),{method:'DELETE'}); loadAliases(); }
+async function loadKeys(){
+  const list = await api('/admin/api/keys');
+  const arr = Array.isArray(list) ? list : (list.keys || list.data || []);
+  $('vkBody').innerHTML = arr.map(k => `<tr><td>${k.id}</td><td>${k.name}</td><td><code>${k.raw_key_masked||k.key_prefix||''}</code></td><td>$${k.daily_budget_usd??0}</td><td>$${k.monthly_budget_usd??0}</td><td>${k.rpm_limit??60}</td><td><button class="btn danger" onclick="delKey(${k.id})">Revoke</button></td></tr>`).join('');
+}
+async function createKey(){
+  const res = await api('/admin/api/keys', {method:'POST', body:JSON.stringify({name:$('vkName').value.trim()||'key', daily_budget_usd:Number($('vkDaily').value||0), monthly_budget_usd:Number($('vkMonthly').value||0), rpm_limit:Number($('vkRpm').value||60)})});
+  const raw = res.api_key || res.key || res.raw_key || JSON.stringify(res);
+  $('newKeyBox').innerHTML = '<strong>Copy once:</strong> <code>' + raw + '</code>';
+  $('newKeyBox').classList.remove('hidden');
+  loadKeys();
+}
+async function delKey(id){ await api('/admin/api/keys/'+id,{method:'DELETE'}); loadKeys(); }
+async function loadLogs(){
+  const list = await api('/admin/api/logs?limit=50');
+  const arr = Array.isArray(list) ? list : (list.logs || list.data || []);
+  $('logBody').innerHTML = arr.map(l => `<tr><td>${l.ts||''}</td><td>${l.requested_model||''}</td><td>${l.actual_model||''}</td><td>${l.status_code||''}</td><td>${l.latency_ms||0} ms</td><td>${(l.prompt_tokens||0)+(l.completion_tokens||0)}</td><td>$${Number(l.cost_usd||0).toFixed(5)}</td></tr>`).join('');
+}
+async function runPlayground(){
+  $('pgOut').textContent = 'Running...';
+  const r = await fetch('/v1/chat/completions', {
+    method:'POST',
+    headers:{'Content-Type':'application/json','Authorization':'Bearer '+$('pgKey').value.trim()},
+    body:JSON.stringify({model:$('pgModel').value.trim(), messages:[{role:'user',content:$('pgMsg').value}]})
+  });
+  $('pgOut').textContent = await r.text();
+  loadLogs();
+}
+if(tok()){ $('admTok').value = tok(); refreshAll(); }
+</script>
+</body>
+</html>

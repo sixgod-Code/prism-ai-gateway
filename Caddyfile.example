@@ -1,0 +1,16 @@
+prism.example.com {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	reverse_proxy 127.0.0.1:8088 {
+		# Do not buffer SSE: forward each event as soon as it arrives.
+		flush_interval -1
+	}
+}
