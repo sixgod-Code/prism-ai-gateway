@@ -615,7 +615,7 @@ class SmartRouter:
                 self._semaphores[channel_id] = (limit, asyncio.Semaphore(limit))
             return self._semaphores[channel_id][1]
 
-    def candidates(self, requested_model: str) -> list[tuple[dict[str, Any], str]]:
+    def candidates(self, requested_model: str, _channels: Any = None) -> list[tuple[dict[str, Any], str]]:
         alias = self.store.get_alias(requested_model)
         models = _json_load(alias["target_models_json"], []) if alias and alias["enabled"] else [requested_model]
         now = _now()
