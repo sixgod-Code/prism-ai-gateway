@@ -283,8 +283,10 @@ async def probe_channel(channel: dict[str, Any]) -> dict[str, Any]:
     models = channel.get("models", channel.get("model_names", [])) or []
     target = model_name(channel, models[0]) if models else "gpt-3.5-turbo"
     started = time.perf_counter()
-    headers = {"Authorization": f"Bearer {channel_key(channel)}"} if channel_key(channel) else {}
-    async with httpx.AsyncClient(timeout=20) as client:
+    headers = {"User-Agent": "Mozilla/5.0"}
+    if channel_key(channel):
+        headers["Authorization"] = f"Bearer {channel_key(channel)}"
+    async with httpx.AsyncClient(timeout=20, transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0")) as client:
         response = await client.post(
             f"{channel_url(channel)}/chat/completions",
             headers=headers,
@@ -393,11 +395,14 @@ async def completions(request: Request, key: dict[str, Any] = Depends(virtual_ke
             continue
         outbound = dict(payload)
         outbound["model"] = upstream_model
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
         if channel_key(channel):
             headers["Authorization"] = f"Bearer {channel_key(channel)}"
         try:
-            client = httpx.AsyncClient(timeout=httpx.Timeout(60, connect=10))
+            client = httpx.AsyncClient(
+                timeout=httpx.Timeout(120, connect=10),
+                transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0"),
+            )
             response = await client.stream(
                 "POST", f"{channel_url(channel)}/chat/completions",
                 headers=headers, json=outbound

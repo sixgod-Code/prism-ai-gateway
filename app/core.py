@@ -172,7 +172,9 @@ class GatewayStore:
                 )
         return result
 
-    def create_channel(self, **fields: Any) -> dict[str, Any]:
+    def create_channel(self, data: Optional[dict[str, Any]] = None, **fields: Any) -> dict[str, Any]:
+        if isinstance(data, dict):
+            fields = {**data, **fields}
         now = _now()
         models = fields.pop("models", fields.pop("models_json", []))
         values = {
@@ -217,7 +219,10 @@ class GatewayStore:
         with self.connection() as db:
             return [self._row(row) for row in db.execute(query)]
 
-    def update_channel(self, channel_id: int, **fields: Any) -> Optional[dict[str, Any]]:
+    def update_channel(self, channel_id: Any, data: Optional[dict[str, Any]] = None, **fields: Any) -> Optional[dict[str, Any]]:
+        channel_id = int(channel_id)
+        if isinstance(data, dict):
+            fields = {**data, **fields}
         allowed = {
             "name", "base_url", "api_key", "provider_type", "priority", "weight",
             "max_concurrency", "input_price_per_1m", "output_price_per_1m", "enabled",
@@ -240,10 +245,35 @@ class GatewayStore:
             )
         return self.get_channel(channel_id)
 
-    def delete_channel(self, channel_id: int) -> bool:
+    def delete_channel(self, channel_id: Any) -> bool:
         with self.connection() as db:
-            cursor = db.execute("DELETE FROM channels WHERE id = ?", (channel_id,))
+            cursor = db.execute("DELETE FROM channels WHERE id = ?", (int(channel_id),))
             return cursor.rowcount > 0
+
+    def record_probe(self, channel_id: Any, result: dict[str, Any]) -> Optional[dict[str, Any]]:
+        return self.update_channel(
+            int(channel_id),
+            last_status="ok" if result.get("ok") else f"http_{result.get('status_code', 'err')}",
+            last_latency_ms=float(result.get("latency_ms", 0)),
+        )
+
+    def create_alias(self, data: Optional[dict[str, Any]] = None, **fields: Any) -> dict[str, Any]:
+        if isinstance(data, dict):
+            fields = {**data, **fields}
+        alias_name = fields.get("alias_name") or fields.get("name") or ""
+        targets = fields.get("target_models") or fields.get("targets") or fields.get("target") or fields.get("model") or []
+        if isinstance(targets, str):
+            targets = [t.strip() for t in targets.split(",") if t.strip()]
+        row = self.upsert_alias(alias_name, targets, bool(fields.get("enabled", True)))
+        if row:
+            row["name"] = row.get("alias_name")
+        return row
+
+    def update_alias(self, ident: str, data: Optional[dict[str, Any]] = None, **fields: Any) -> dict[str, Any]:
+        if isinstance(data, dict):
+            fields = {**data, **fields}
+        fields.setdefault("alias_name", ident)
+        return self.create_alias(fields)
 
     def upsert_alias(
         self, alias_name: str, target_models: Iterable[str], enabled: bool = True
@@ -279,7 +309,13 @@ class GatewayStore:
             query += " WHERE enabled = 1"
         query += " ORDER BY alias_name"
         with self.connection() as db:
-            return [self._row(row) for row in db.execute(query)]
+            out = []
+            for row in db.execute(query):
+                d = self._row(row)
+                if d:
+                    d["name"] = d.get("alias_name")
+                    out.append(d)
+            return out
 
     def delete_alias(self, alias_name: str) -> bool:
         with self.connection() as db:
@@ -318,6 +354,54 @@ class GatewayStore:
                 "SELECT * FROM virtual_keys WHERE id = ?", (cursor.lastrowid,)
             ).fetchone()
         return raw_key, self._row(row)
+
+    def create_key(self, data: Optional[dict[str, Any]] = None, **fields: Any) -> dict[str, Any]:
+        if isinstance(data, dict):
+            fields = {**data, **fields}
+        raw_key = fields.get("token") or ("sk-prism-" + secrets.token_urlsafe(32))
+        key_hash = hashlib.sha256(raw_key.encode()).hexdigest()
+        prefix = raw_key[:14]
+        masked = raw_key[:14] + "..." + raw_key[-4:]
+        allowed = fields.get("allowed_models", fields.get("allowed_models_json", []))
+        monthly = float(fields.get("monthly_budget_usd", fields.get("budget_usd", 0)) or 0)
+        daily = float(fields.get("daily_budget_usd", 0) or 0)
+        values = (
+            fields.get("name") or "default-key",
+            key_hash,
+            prefix,
+            masked,
+            _json_dump(allowed),
+            daily,
+            monthly,
+            int(fields.get("rpm_limit", 0) or 0),
+            int(bool(fields.get("enabled", 1))),
+            _now(),
+        )
+        with self.connection() as db:
+            cursor = db.execute(
+                """
+                INSERT INTO virtual_keys
+                (name, key_hash, key_prefix, raw_key_masked, allowed_models_json,
+                 daily_budget_usd, monthly_budget_usd, rpm_limit, enabled, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                values,
+            )
+            row = db.execute("SELECT * FROM virtual_keys WHERE id = ?", (cursor.lastrowid,)).fetchone()
+        return self._row(row)
+
+    def get_key_by_token(self, raw_key: str) -> Optional[dict[str, Any]]:
+        return self.lookup_virtual_key(raw_key)
+
+    def update_key(self, key_id: Any, data: Optional[dict[str, Any]] = None, **fields: Any) -> Optional[dict[str, Any]]:
+        if isinstance(data, dict):
+            fields = {**data, **fields}
+        if "budget_usd" in fields and "monthly_budget_usd" not in fields:
+            fields["monthly_budget_usd"] = fields["budget_usd"]
+        return self.update_virtual_key(int(key_id), **fields)
+
+    def delete_key(self, key_id: Any) -> bool:
+        return self.delete_virtual_key(int(key_id))
 
     def lookup_virtual_key(self, raw_key: str) -> Optional[dict[str, Any]]:
         key_hash = hashlib.sha256(raw_key.encode()).hexdigest()
@@ -398,22 +482,24 @@ class GatewayStore:
             rows = conn.execute("SELECT * FROM request_logs ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
             return [dict(r) for r in rows]
 
-    def log_request(self, **entry: Any) -> int:
+    def log_request(self, data: Optional[dict[str, Any]] = None, **entry: Any) -> int:
+        if isinstance(data, dict):
+            entry = {**data, **entry}
+        usage = entry.get("usage") if isinstance(entry.get("usage"), dict) else {}
         fields = {
             "ts": _now(),
-            "virtual_key_id": None,
-            "channel_id": None,
-            "requested_model": "",
-            "actual_model": None,
-            "status_code": 0,
-            "latency_ms": 0,
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "cost_usd": 0,
-            "error_msg": None,
-            "is_stream": 0,
+            "virtual_key_id": entry.get("virtual_key_id", entry.get("key_id")),
+            "channel_id": entry.get("channel_id"),
+            "requested_model": entry.get("requested_model", entry.get("model", "")),
+            "actual_model": entry.get("actual_model", entry.get("model")),
+            "status_code": int(entry.get("status_code", entry.get("status", 200)) or 200),
+            "latency_ms": int(entry.get("latency_ms", 0) or 0),
+            "prompt_tokens": int(entry.get("prompt_tokens", usage.get("prompt_tokens", 0)) or 0),
+            "completion_tokens": int(entry.get("completion_tokens", usage.get("completion_tokens", 0)) or 0),
+            "cost_usd": float(entry.get("cost_usd", 0) or 0),
+            "error_msg": entry.get("error_msg", entry.get("error")),
+            "is_stream": int(bool(entry.get("is_stream", entry.get("stream", 0)))),
         }
-        fields.update(entry)
         with self.connection() as db:
             cursor = db.execute(
                 """
