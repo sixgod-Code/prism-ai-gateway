@@ -329,6 +329,9 @@ class GatewayStore:
                 ).fetchone()
             )
 
+    def list_keys(self, enabled_only: bool = False):
+        return self.list_virtual_keys(enabled_only=enabled_only)
+
     def list_virtual_keys(self, enabled_only: bool = False) -> list[dict[str, Any]]:
         query = "SELECT * FROM virtual_keys"
         if enabled_only:
@@ -388,6 +391,12 @@ class GatewayStore:
                 (start_ts, end_ts),
             ).fetchone()
             return float(row["total"])
+
+    def get_logs(self, limit: int = 100):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("SELECT * FROM request_logs ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+            return [dict(r) for r in rows]
 
     def log_request(self, **entry: Any) -> int:
         fields = {
