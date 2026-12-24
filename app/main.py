@@ -1,6 +1,8 @@
 import asyncio
+import csv
 import hmac
 import inspect
+import io
 import json
 import os
 import secrets
@@ -11,10 +13,11 @@ from typing import Any
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.core import BudgetGuard, GatewayStore, SmartRouter, compute_cost_usd
+from app.core import BudgetGuard, GatewayStore, SmartRouter, compute_cost_usd, validate_upstream_url
 
 
 store = GatewayStore()
@@ -269,14 +272,13 @@ def estimate_usage(body: dict[str, Any], text: str) -> dict[str, int]:
     return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c}
 
 
-def cost_for(model: str, usage: dict[str, int]) -> float:
-    for args in ((model, usage), (usage, model), (usage,), (model, usage["prompt_tokens"],
-                                                               usage["completion_tokens"])):
-        try:
-            return float(compute_cost_usd(*args))
-        except (TypeError, KeyError, ValueError):
-            continue
-    return 0.0
+def cost_for(channel: dict[str, Any], usage: dict[str, int]) -> float:
+    return compute_cost_usd(
+        int(usage.get("prompt_tokens", 0) or 0),
+        int(usage.get("completion_tokens", 0) or 0),
+        float(channel.get("input_price_per_1m", 0) or 0),
+        float(channel.get("output_price_per_1m", 0) or 0),
+    )
 
 
 async def probe_channel(channel: dict[str, Any]) -> dict[str, Any]:
@@ -353,6 +355,8 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Prism AI Gateway", lifespan=lifespan)
+if (ROOT / "static").exists():
+    app.mount("/static", StaticFiles(directory=str(ROOT / "static")), name="static")
 
 
 @app.get("/")
@@ -398,6 +402,7 @@ async def completions(request: Request, key: dict[str, Any] = Depends(virtual_ke
         headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
         if channel_key(channel):
             headers["Authorization"] = f"Bearer {channel_key(channel)}"
+        started = time.perf_counter()
         try:
             client = httpx.AsyncClient(
                 timeout=httpx.Timeout(120, connect=10),
@@ -409,11 +414,19 @@ async def completions(request: Request, key: dict[str, Any] = Depends(virtual_ke
             ).__aenter__()
             if response.status_code in (429, 502, 503, 504):
                 last_error = f"Upstream returned {response.status_code}"
+                router.report(int(channel["id"]), response.status_code, round((time.perf_counter() - started) * 1000))
                 await response.aclose()
                 await client.aclose()
                 continue
             if response.status_code >= 400:
                 detail = await response.aread()
+                lat_ms = round((time.perf_counter() - started) * 1000)
+                router.report(int(channel["id"]), response.status_code, lat_ms)
+                await write_log({
+                    "key_id": key.get("id"), "model": model, "actual_model": upstream_model,
+                    "channel_id": channel.get("id"), "status_code": response.status_code,
+                    "latency_ms": lat_ms, "error_msg": detail.decode("utf-8", "ignore")[:200], "stream": stream,
+                })
                 await response.aclose()
                 await client.aclose()
                 return JSONResponse(
@@ -422,7 +435,7 @@ async def completions(request: Request, key: dict[str, Any] = Depends(virtual_ke
                 )
 
             if stream:
-                async def generate(resp=response, http_client=client, ch=channel):
+                async def generate(resp=response, http_client=client, ch=channel, um=upstream_model, t0=started):
                     chunks: list[str] = []
                     usage: dict[str, int] = {}
                     try:
@@ -435,18 +448,23 @@ async def completions(request: Request, key: dict[str, Any] = Depends(virtual_ke
                                 if raw != "[DONE]":
                                     try:
                                         obj = json.loads(raw)
-                                        usage.update(usage_from_json(obj))
+                                        u = usage_from_json(obj)
+                                        if u.get("total_tokens"):
+                                            usage.update(u)
                                     except json.JSONDecodeError:
                                         pass
                             yield (line + "\n\n").encode()
                     finally:
+                        lat_ms = round((time.perf_counter() - t0) * 1000)
                         text = "\n".join(chunks)
                         if not usage.get("total_tokens"):
                             usage = estimate_usage(body, text)
+                        router.report(int(ch["id"]), 200, lat_ms)
                         await write_log({
-                            "key_id": key.get("id"), "model": model,
+                            "key_id": key.get("id"), "model": model, "actual_model": um,
                             "channel_id": ch.get("id"), "usage": usage,
-                            "cost_usd": cost_for(model, usage), "stream": True,
+                            "cost_usd": cost_for(ch, usage), "latency_ms": lat_ms,
+                            "status_code": 200, "stream": True,
                         })
                         await resp.aclose()
                         await http_client.aclose()
@@ -454,6 +472,7 @@ async def completions(request: Request, key: dict[str, Any] = Depends(virtual_ke
                 return StreamingResponse(generate(), media_type="text/event-stream")
 
             raw = await response.aread()
+            lat_ms = round((time.perf_counter() - started) * 1000)
             await response.aclose()
             await client.aclose()
             result = json.loads(raw)
@@ -461,10 +480,12 @@ async def completions(request: Request, key: dict[str, Any] = Depends(virtual_ke
             if not usage.get("total_tokens"):
                 usage = estimate_usage(body, json.dumps(result))
                 result["usage"] = usage
-            cost = cost_for(model, usage)
+            cost = cost_for(channel, usage)
+            router.report(int(channel["id"]), 200, lat_ms)
             await write_log({
-                "key_id": key.get("id"), "model": model, "channel_id": channel.get("id"),
-                "usage": usage, "cost_usd": cost, "status_code": 200, "stream": False,
+                "key_id": key.get("id"), "model": model, "actual_model": upstream_model,
+                "channel_id": channel.get("id"), "usage": usage, "cost_usd": cost,
+                "latency_ms": lat_ms, "status_code": 200, "stream": False,
             })
             return JSONResponse(result)
         except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
@@ -483,18 +504,41 @@ async def completions(request: Request, key: dict[str, Any] = Depends(virtual_ke
 
 @app.get("/admin/api/channels", dependencies=[Depends(admin)])
 async def admin_channels():
-    return await list_entities("channels")
+    out = []
+    for ch in await list_entities("channels"):
+        item = dict(ch)
+        k = str(item.get("api_key", ""))
+        item["api_key_masked"] = (k[:10] + "..." + k[-4:]) if len(k) > 16 else ("***" if k else "")
+        item.pop("api_key", None)
+        out.append(item)
+    return out
 
 
 @app.post("/admin/api/channels", dependencies=[Depends(admin)])
 async def admin_create_channel(body: ChannelBody):
-    return as_dict(await create_entity("channels", body.model_dump(exclude_none=True)))
+    data = body.model_dump(exclude_none=True)
+    settings = store.get_settings()
+    if data.get("base_url"):
+        try:
+            data["base_url"] = validate_upstream_url(data["base_url"], bool(settings.get("ssrf_protection", True)))
+        except ValueError as exc:
+            raise HTTPException(400, detail=str(exc))
+    return as_dict(await create_entity("channels", data))
 
 
 @app.put("/admin/api/channels/{ident}", dependencies=[Depends(admin)])
 @app.patch("/admin/api/channels/{ident}", dependencies=[Depends(admin)])
 async def admin_update_channel(ident: str, body: ChannelBody):
-    return as_dict(await update_entity("channels", ident, body.model_dump(exclude_none=True)))
+    data = body.model_dump(exclude_none=True)
+    if not data.get("api_key"):
+        data.pop("api_key", None)
+    settings = store.get_settings()
+    if data.get("base_url"):
+        try:
+            data["base_url"] = validate_upstream_url(data["base_url"], bool(settings.get("ssrf_protection", True)))
+        except ValueError as exc:
+            raise HTTPException(400, detail=str(exc))
+    return as_dict(await update_entity("channels", ident, data))
 
 
 @app.delete("/admin/api/channels/{ident}", dependencies=[Depends(admin)])
@@ -547,10 +591,11 @@ async def admin_delete_alias(ident: str):
 @app.get("/admin/api/keys", dependencies=[Depends(admin)])
 async def admin_keys():
     result = []
-    for item in await list_entities("keys"):
+    for item in store.enrich_keys(await list_entities("keys")):
         clean = dict(item)
         clean.pop("token", None)
         clean.pop("plaintext", None)
+        clean.pop("key_hash", None)
         result.append(clean)
     return result
 
@@ -580,21 +625,124 @@ async def admin_delete_key(ident: str):
 
 @app.get("/admin/api/stats", dependencies=[Depends(admin)])
 async def admin_stats():
-    for name in ("stats", "get_stats"):
-        try:
-            return as_dict(await call(store, name))
-        except AttributeError:
+    dash = store.dashboard_analytics("7d", "day")
+    s = dash["summary"]
+    return {
+        "requests": s["total_requests"],
+        "channels": s["total_channels"],
+        "aliases": s["total_aliases"],
+        "keys": s["total_keys"],
+        **s,
+    }
+
+
+@app.get("/admin/api/dashboard", dependencies=[Depends(admin)])
+async def admin_dashboard(range: str = "7d", granularity: str = "day"):
+    return store.dashboard_analytics(range, granularity)
+
+
+@app.get("/admin/api/settings", dependencies=[Depends(admin)])
+async def admin_get_settings():
+    return store.get_settings()
+
+
+@app.put("/admin/api/settings", dependencies=[Depends(admin)])
+async def admin_put_settings(request: Request):
+    data = await request.json()
+    updated = store.update_settings(data if isinstance(data, dict) else {})
+    budget.global_daily_cap_usd = float(updated.get("global_daily_cap_usd", 0) or 0)
+    return updated
+
+
+@app.post("/admin/api/playground", dependencies=[Depends(admin)])
+async def admin_playground(request: Request):
+    body = await request.json()
+    model = str(body.get("model", "")).strip()
+    messages = body.get("messages") or []
+    if not model or not messages:
+        raise HTTPException(400, detail="model and messages are required")
+    channel_list = await all_channels()
+    options = await route(model, channel_list)
+    if not options:
+        raise HTTPException(503, detail="No healthy channel supports this model")
+
+    max_tokens = int(body.get("max_tokens", 1024) or 1024)
+    temperature = body.get("temperature")
+    last_err = "All channels failed"
+    for channel, upstream_model in options:
+        if not channel_url(channel):
             continue
-    logs = await list_entities("logs")
-    return {"requests": len(logs), "channels": len(await list_entities("channels")),
-            "aliases": len(await list_entities("aliases")), "keys": len(await list_entities("keys"))}
+        outbound: dict[str, Any] = {
+            "model": upstream_model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+        if temperature is not None:
+            outbound["temperature"] = float(temperature)
+        headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
+        if channel_key(channel):
+            headers["Authorization"] = f"Bearer {channel_key(channel)}"
+        started = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(120, connect=10),
+                transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0"),
+            ) as client:
+                resp = await client.post(f"{channel_url(channel)}/chat/completions", headers=headers, json=outbound)
+            lat_ms = round((time.perf_counter() - started) * 1000)
+            if resp.status_code in (429, 502, 503, 504):
+                last_err = f"HTTP {resp.status_code}"
+                router.report(int(channel["id"]), resp.status_code, lat_ms)
+                continue
+            if resp.status_code >= 400:
+                last_err = f"HTTP {resp.status_code}: {resp.text[:160]}"
+                router.report(int(channel["id"]), resp.status_code, lat_ms)
+                continue
+            data = resp.json()
+            usage = usage_from_json(data)
+            reply = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
+            if not usage.get("total_tokens"):
+                usage = estimate_usage(outbound, reply)
+            cost = cost_for(channel, usage)
+            router.report(int(channel["id"]), 200, lat_ms)
+            await write_log({
+                "key_id": None, "model": model, "actual_model": upstream_model,
+                "channel_id": channel.get("id"), "usage": usage, "cost_usd": cost,
+                "latency_ms": lat_ms, "status_code": 200, "stream": False,
+            })
+            return {
+                "ok": True,
+                "content": reply,
+                "channel_name": channel.get("name"),
+                "requested_model": model,
+                "actual_model": upstream_model,
+                "latency_ms": lat_ms,
+                "usage": usage,
+                "cost_usd": cost,
+            }
+        except Exception as exc:
+            last_err = str(exc)
+            continue
+    raise HTTPException(503, detail=last_err)
+
+
+@app.get("/admin/api/export/logs.csv", dependencies=[Depends(admin)])
+async def admin_export_logs_csv(limit: int = 1000):
+    items = store.get_logs(limit=min(max(limit, 1), 5000))
+    buf = io.StringIO()
+    cols = ["id", "ts", "channel_name", "key_name", "requested_model", "actual_model", "status_code", "latency_ms", "prompt_tokens", "completion_tokens", "cost_usd", "is_stream", "error_msg"]
+    writer = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
+    writer.writeheader()
+    for row in items:
+        writer.writerow(row)
+    return Response(
+        content=buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": "attachment; filename=prism-gateway-logs.csv"},
+    )
 
 
 @app.get("/admin/api/logs", dependencies=[Depends(admin)])
-async def admin_logs(limit: int = 100):
-    for name in ("get_logs", "list_logs"):
-        try:
-            return rows(await call(store, name, min(max(limit, 1), 1000)))
-        except AttributeError:
-            continue
-    return (await list_entities("logs"))[:limit]
+async def admin_logs(limit: int = 100, model: str = "", status: str = "", channel_id: int | None = None):
+    return store.get_logs(limit=min(max(limit, 1), 1000), model=model, status=status, channel_id=channel_id)

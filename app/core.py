@@ -1,8 +1,10 @@
 import asyncio
 import hashlib
+import ipaddress
 import json
 import os
 import secrets
+import socket
 import sqlite3
 import threading
 import time
@@ -11,6 +13,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
+from urllib.parse import urlsplit
 
 
 SCHEMA = """
@@ -75,6 +78,11 @@ CREATE TABLE IF NOT EXISTS request_logs (
     FOREIGN KEY(channel_id) REFERENCES channels(id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS gateway_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_request_logs_ts ON request_logs(ts);
 CREATE INDEX IF NOT EXISTS idx_request_logs_key_ts ON request_logs(virtual_key_id, ts);
 CREATE INDEX IF NOT EXISTS idx_request_logs_channel_ts ON request_logs(channel_id, ts);
@@ -136,6 +144,32 @@ def compute_cost_usd(
         + max(0, int(completion_tokens or 0)) * float(out_price or 0) / 1_000_000,
         10,
     )
+
+
+def validate_upstream_url(value: str, ssrf_protection: bool = True) -> str:
+    raw = str(value or "").strip()
+    if not raw or any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw):
+        raise ValueError("Invalid upstream URL")
+    parsed = urlsplit(raw)
+    if parsed.scheme not in ("https", "http"):
+        raise ValueError("URL must start with https:// or http://")
+    if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+        raise ValueError("Invalid URL host or forbidden userinfo")
+    if parsed.fragment:
+        raise ValueError("URL fragments are not allowed")
+    if ssrf_protection:
+        host = parsed.hostname.rstrip(".").lower()
+        if host in ("localhost", "metadata.google.internal") or host.endswith(".local"):
+            raise ValueError(f"Blocked private/local host under SSRF protection: {host}")
+        try:
+            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+            for info in infos:
+                addr = ipaddress.ip_address(info[4][0])
+                if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved or addr.is_multicast or addr.is_unspecified:
+                    raise ValueError(f"Blocked private IP {addr} under SSRF protection")
+        except socket.gaierror:
+            pass
+    return raw.rstrip("/")
 
 
 class GatewayStore:
@@ -476,11 +510,237 @@ class GatewayStore:
             ).fetchone()
             return float(row["total"])
 
-    def get_logs(self, limit: int = 100):
-        with sqlite3.connect(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
-            rows = conn.execute("SELECT * FROM request_logs ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
-            return [dict(r) for r in rows]
+    def get_logs(self, limit: int = 100, model: str = "", status: str = "", channel_id: Optional[int] = None) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if model:
+            clauses.append("(r.requested_model LIKE ? OR r.actual_model LIKE ?)")
+            params.extend([f"%{model}%", f"%{model}%"])
+        if status == "ok":
+            clauses.append("r.status_code >= 200 AND r.status_code < 400")
+        elif status == "error":
+            clauses.append("r.status_code >= 400")
+        elif status and status.isdigit():
+            clauses.append("r.status_code = ?")
+            params.append(int(status))
+        if channel_id is not None:
+            clauses.append("r.channel_id = ?")
+            params.append(int(channel_id))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        query = f"""
+            SELECT r.*, c.name AS channel_name, k.name AS key_name
+            FROM request_logs r
+            LEFT JOIN channels c ON c.id = r.channel_id
+            LEFT JOIN virtual_keys k ON k.id = r.virtual_key_id
+            {where}
+            ORDER BY r.id DESC
+            LIMIT ?
+        """
+        params.append(int(limit))
+        with self.connection() as db:
+            return [dict(r) for r in db.execute(query, params).fetchall()]
+
+    def get_settings(self) -> dict[str, Any]:
+        defaults: dict[str, Any] = {
+            "global_daily_cap_usd": float(os.getenv("PRISM_GLOBAL_DAILY_CAP_USD", "0") or 0),
+            "ssrf_protection": True,
+            "default_timeout_sec": 120,
+            "gateway_name": "Prism AI Gateway",
+        }
+        with self.connection() as db:
+            for row in db.execute("SELECT key, value FROM gateway_settings").fetchall():
+                try:
+                    defaults[row["key"]] = json.loads(row["value"])
+                except Exception:
+                    defaults[row["key"]] = row["value"]
+        return defaults
+
+    def update_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
+        allowed = {"global_daily_cap_usd", "ssrf_protection", "default_timeout_sec", "gateway_name"}
+        with self.connection() as db:
+            for k, v in updates.items():
+                if k in allowed:
+                    db.execute(
+                        "INSERT INTO gateway_settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (k, json.dumps(v)),
+                    )
+        return self.get_settings()
+
+    def enrich_keys(self, keys: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        now = _now()
+        day_start = _utc_day_start(now)
+        month_start = _utc_month_start(now)
+        with self.connection() as db:
+            stats_map: dict[int, dict[str, Any]] = {}
+            for row in db.execute(
+                """
+                SELECT virtual_key_id,
+                       COUNT(*) AS total_requests,
+                       COALESCE(SUM(CASE WHEN ts >= ? THEN cost_usd ELSE 0 END), 0) AS today_spend,
+                       COALESCE(SUM(CASE WHEN ts >= ? THEN cost_usd ELSE 0 END), 0) AS month_spend,
+                       COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS total_tokens
+                FROM request_logs
+                WHERE virtual_key_id IS NOT NULL
+                GROUP BY virtual_key_id
+                """,
+                (day_start, month_start),
+            ).fetchall():
+                stats_map[int(row["virtual_key_id"])] = {
+                    "total_requests": int(row["total_requests"]),
+                    "today_spend_usd": round(float(row["today_spend"]), 6),
+                    "month_spend_usd": round(float(row["month_spend"]), 6),
+                    "total_tokens": int(row["total_tokens"]),
+                }
+        enriched = []
+        for item in keys:
+            copy_item = dict(item)
+            st = stats_map.get(int(item.get("id", 0)), {})
+            copy_item["total_requests"] = st.get("total_requests", 0)
+            copy_item["today_spend_usd"] = st.get("today_spend_usd", 0.0)
+            copy_item["month_spend_usd"] = st.get("month_spend_usd", 0.0)
+            copy_item["total_tokens"] = st.get("total_tokens", 0)
+            enriched.append(copy_item)
+        return enriched
+
+    def dashboard_analytics(self, range_key: str = "7d", granularity: str = "day") -> dict[str, Any]:
+        now = _now()
+        ranges = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "all": 3650 * 86400}
+        span = ranges.get(range_key, 7 * 86400)
+        start_ts = 0.0 if range_key == "all" else (now - span)
+        day_start = _utc_day_start(now)
+        settings = self.get_settings()
+
+        with self.connection() as db:
+            rows = db.execute(
+                """
+                SELECT ts, requested_model, actual_model, status_code, latency_ms,
+                       prompt_tokens, completion_tokens, cost_usd, channel_id
+                FROM request_logs
+                WHERE ts >= ?
+                ORDER BY ts ASC
+                """,
+                (start_ts,),
+            ).fetchall()
+
+            total_req = len(rows)
+            ok_req = sum(1 for r in rows if 200 <= int(r["status_code"]) < 400)
+            err_req = total_req - ok_req
+            prompt_tok = sum(int(r["prompt_tokens"] or 0) for r in rows)
+            comp_tok = sum(int(r["completion_tokens"] or 0) for r in rows)
+            total_cost = round(sum(float(r["cost_usd"] or 0) for r in rows), 6)
+            today_cost = round(self.global_spend(day_start), 6)
+            latencies = sorted(int(r["latency_ms"] or 0) for r in rows if int(r["latency_ms"] or 0) > 0)
+            avg_lat = round(sum(latencies) / len(latencies)) if latencies else 0
+            p95_lat = latencies[min(len(latencies) - 1, round((len(latencies) - 1) * 0.95))] if latencies else 0
+
+            # Model distribution
+            model_agg: dict[str, dict[str, Any]] = {}
+            for r in rows:
+                m = r["actual_model"] or r["requested_model"] or "unknown"
+                slot = model_agg.setdefault(m, {"model": m, "requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost_usd": 0.0, "lat_sum": 0, "lat_cnt": 0})
+                slot["requests"] += 1
+                pt = int(r["prompt_tokens"] or 0)
+                ct = int(r["completion_tokens"] or 0)
+                slot["prompt_tokens"] += pt
+                slot["completion_tokens"] += ct
+                slot["total_tokens"] += pt + ct
+                slot["cost_usd"] += float(r["cost_usd"] or 0)
+                if int(r["latency_ms"] or 0) > 0:
+                    slot["lat_sum"] += int(r["latency_ms"])
+                    slot["lat_cnt"] += 1
+            model_dist = []
+            for v in sorted(model_agg.values(), key=lambda x: (-x["total_tokens"], -x["requests"])):
+                model_dist.append({
+                    "model": v["model"],
+                    "requests": v["requests"],
+                    "prompt_tokens": v["prompt_tokens"],
+                    "completion_tokens": v["completion_tokens"],
+                    "total_tokens": v["total_tokens"],
+                    "cost_usd": round(v["cost_usd"], 6),
+                    "avg_latency_ms": round(v["lat_sum"] / v["lat_cnt"]) if v["lat_cnt"] else 0,
+                })
+
+            # Time-series trend
+            bucket_fmt = "%m-%d %H:00" if (granularity == "hour" or range_key == "24h") else "%Y-%m-%d"
+            buckets: dict[str, dict[str, Any]] = {}
+            if granularity == "hour" or range_key == "24h":
+                steps = 24
+                for i in range(steps - 1, -1, -1):
+                    lbl = datetime.fromtimestamp(now - i * 3600).strftime(bucket_fmt)
+                    buckets[lbl] = {"label": lbl, "requests": 0, "ok": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost_usd": 0.0}
+            else:
+                days = 7 if range_key == "7d" else (30 if range_key == "30d" else 7)
+                for i in range(days - 1, -1, -1):
+                    lbl = datetime.fromtimestamp(now - i * 86400).strftime(bucket_fmt)
+                    buckets[lbl] = {"label": lbl, "requests": 0, "ok": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost_usd": 0.0}
+
+            for r in rows:
+                lbl = datetime.fromtimestamp(float(r["ts"])).strftime(bucket_fmt)
+                b = buckets.setdefault(lbl, {"label": lbl, "requests": 0, "ok": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost_usd": 0.0})
+                b["requests"] += 1
+                if 200 <= int(r["status_code"]) < 400:
+                    b["ok"] += 1
+                pt = int(r["prompt_tokens"] or 0)
+                ct = int(r["completion_tokens"] or 0)
+                b["prompt_tokens"] += pt
+                b["completion_tokens"] += ct
+                b["total_tokens"] += pt + ct
+                b["cost_usd"] = round(b["cost_usd"] + float(r["cost_usd"] or 0), 6)
+
+            trend = []
+            for b in buckets.values():
+                rate = round((b["ok"] / b["requests"]) * 100, 1) if b["requests"] else 100.0
+                trend.append({**b, "success_rate": rate})
+
+            channels = self.list_channels()
+            aliases = self.list_aliases()
+            keys = self.list_virtual_keys()
+            ch_health = []
+            for ch in channels:
+                cd_rem = max(0, round(float(ch.get("cooldown_until", 0) or 0) - now))
+                ch_24 = db.execute(
+                    "SELECT COUNT(*) AS cnt, COALESCE(SUM(cost_usd), 0) AS spend FROM request_logs WHERE channel_id = ? AND ts >= ?",
+                    (ch["id"], now - 86400),
+                ).fetchone()
+                ch_health.append({
+                    "id": ch["id"],
+                    "name": ch["name"],
+                    "provider_type": ch["provider_type"],
+                    "enabled": bool(ch["enabled"]),
+                    "last_status": ch["last_status"],
+                    "last_latency_ms": int(ch.get("last_latency_ms") or 0),
+                    "fail_count": int(ch.get("fail_count") or 0),
+                    "cooldown_remaining_sec": cd_rem,
+                    "requests_24h": int(ch_24["cnt"]),
+                    "spend_24h_usd": round(float(ch_24["spend"]), 6),
+                    "models": ch.get("models", []),
+                })
+
+        return {
+            "range": range_key,
+            "granularity": granularity,
+            "summary": {
+                "total_requests": total_req,
+                "success_requests": ok_req,
+                "error_requests": err_req,
+                "success_rate": round((ok_req / total_req) * 100, 1) if total_req else 100.0,
+                "prompt_tokens": prompt_tok,
+                "completion_tokens": comp_tok,
+                "total_tokens": prompt_tok + comp_tok,
+                "total_cost_usd": total_cost,
+                "today_cost_usd": today_cost,
+                "global_daily_cap_usd": float(settings.get("global_daily_cap_usd", 0) or 0),
+                "avg_latency_ms": avg_lat,
+                "p95_latency_ms": p95_lat,
+                "active_channels": sum(1 for c in channels if c.get("enabled")),
+                "total_channels": len(channels),
+                "total_aliases": len(aliases),
+                "total_keys": len(keys),
+            },
+            "model_distribution": model_dist,
+            "trend": trend,
+            "channels_health": ch_health,
+        }
 
     def log_request(self, data: Optional[dict[str, Any]] = None, **entry: Any) -> int:
         if isinstance(data, dict):
