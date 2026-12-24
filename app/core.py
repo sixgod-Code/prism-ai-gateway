@@ -694,7 +694,7 @@ class BudgetGuard:
             raise PermissionError("virtual key is disabled or unknown")
 
         allowed = _json_load(key["allowed_models_json"], [])
-        if allowed and requested_model not in allowed and "*" not in allowed:
+        if allowed and requested_model != "*" and requested_model not in allowed and "*" not in allowed:
             alias = self.store.get_alias(requested_model)
             alias_models = _json_load(alias["target_models_json"], []) if alias else []
             if not any(model in allowed for model in alias_models):
