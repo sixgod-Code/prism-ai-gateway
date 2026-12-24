@@ -722,5 +722,17 @@ class BudgetGuard:
                 raise RuntimeError("global daily budget exceeded")
             bucket.append(now)
 
-    def check(self, virtual_key_id: int, requested_model: str, estimated_cost_usd: float = 0.0) -> None:
-        self.authorize(virtual_key_id, requested_model, estimated_cost_usd)
+    def check(self, virtual_key_id: Any, requested_model: Any = "*", estimated_cost_usd: float = 0.0) -> dict[str, Any]:
+        if isinstance(virtual_key_id, dict):
+            virtual_key_id = int(virtual_key_id["id"])
+        if isinstance(requested_model, (int, float)):
+            estimated_cost_usd = float(requested_model)
+            requested_model = "*"
+        try:
+            self.authorize(int(virtual_key_id), str(requested_model or "*"), float(estimated_cost_usd or 0.0))
+            return {"allowed": True}
+        except PermissionError as exc:
+            return {"allowed": False, "reason": str(exc), "status": 403}
+        except RuntimeError as exc:
+            msg = str(exc)
+            return {"allowed": False, "reason": msg, "status": 429 if "RPM" in msg else 402}
