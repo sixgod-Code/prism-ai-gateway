@@ -1,11 +1,13 @@
 import asyncio
 import csv
+import hashlib
 import hmac
 import inspect
 import io
 import json
 import os
 import secrets
+import sqlite3
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -73,7 +75,23 @@ def rows(value: Any) -> list[dict[str, Any]]:
 
 
 def enabled(item: dict[str, Any]) -> bool:
-    return item.get("enabled", item.get("is_enabled", True)) is not False
+    return bool(item.get("enabled", item.get("is_enabled", True)))
+
+
+def _mask_channel(ch: dict[str, Any]) -> dict[str, Any]:
+    item = dict(ch)
+    k = str(item.get("api_key", ""))
+    item["api_key_masked"] = (k[:10] + "..." + k[-4:]) if len(k) > 16 else ("***" if k else "")
+    item.pop("api_key", None)
+    return item
+
+
+def _sanitize_key(item: dict[str, Any]) -> dict[str, Any]:
+    clean = dict(item)
+    clean.pop("token", None)
+    clean.pop("plaintext", None)
+    clean.pop("key_hash", None)
+    return clean
 
 
 async def list_entities(kind: str) -> list[dict[str, Any]]:
@@ -157,10 +175,12 @@ async def virtual_key(authorization: str | None = Header(default=None)) -> dict[
                     return key
         except AttributeError:
             continue
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
     for key in await list_entities("keys"):
-        if hmac.compare_digest(str(key.get("key_hash", "")), token) or (
-            key.get("token") == token and enabled(key)
-        ):
+        if not enabled(key):
+            continue
+        stored_hash = str(key.get("key_hash", ""))
+        if stored_hash and hmac.compare_digest(stored_hash, token_hash):
             return key
     raise HTTPException(401, detail="Invalid API key")
 
@@ -187,7 +207,7 @@ async def public_models() -> list[dict[str, Any]]:
             names.add(model_name(channel, model))
     for alias in await list_entities("aliases"):
         if enabled(alias):
-            names.add(str(alias.get("name", alias.get("alias", ""))))
+            names.add(str(alias.get("alias_name") or alias.get("name") or alias.get("alias") or ""))
     return [
         {"id": name, "object": "model", "created": 0, "owned_by": "prism"}
         for name in sorted(x for x in names if x)
@@ -231,15 +251,18 @@ async def route(model: str, channel_list: list[dict[str, Any]]) -> list[tuple[di
     return candidates(model, channel_list)
 
 
-async def enforce_budget(key: dict[str, Any], estimated: float = 0) -> None:
+async def enforce_budget(key: dict[str, Any], model: str = "*", estimated: float = 0) -> None:
     for name in ("check", "allow", "enforce", "check_budget"):
         try:
-            result = await call(budget, name, key, estimated)
+            if name == "check":
+                result = await call(budget, name, key, model, estimated)
+            else:
+                result = await call(budget, name, key, estimated)
             if result is False:
                 raise HTTPException(402, detail="Budget cap exceeded")
             if isinstance(result, dict) and not result.get("allowed", True):
                 raise HTTPException(
-                    402 if result.get("status") != 429 else 429,
+                    int(result.get("status") or 402),
                     detail=result.get("reason", "Budget cap exceeded"),
                 )
             return
@@ -377,11 +400,16 @@ async def models(_: dict[str, Any] = Depends(virtual_key)):
 
 @app.post("/v1/chat/completions")
 async def completions(request: Request, key: dict[str, Any] = Depends(virtual_key)):
-    body = await request.json()
-    model = str(body.get("model", ""))
+    try:
+        body = await request.json()
+    except Exception:
+        return error("Invalid JSON body", 400)
+    if not isinstance(body, dict):
+        return error("JSON object body is required", 400)
+    model = str(body.get("model", "")).strip()
     if not model:
         return error("model is required", 400)
-    await enforce_budget(key)
+    await enforce_budget(key, model=model)
     channel_list = await all_channels()
     options = await route(model, channel_list)
     if not options:
@@ -403,15 +431,18 @@ async def completions(request: Request, key: dict[str, Any] = Depends(virtual_ke
         if channel_key(channel):
             headers["Authorization"] = f"Bearer {channel_key(channel)}"
         started = time.perf_counter()
+        client = None
+        response = None
         try:
             client = httpx.AsyncClient(
                 timeout=httpx.Timeout(120, connect=10),
                 transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0"),
             )
-            response = await client.stream(
+            req = client.build_request(
                 "POST", f"{channel_url(channel)}/chat/completions",
-                headers=headers, json=outbound
-            ).__aenter__()
+                headers=headers, json=outbound,
+            )
+            response = await client.send(req, stream=True)
             if response.status_code in (429, 502, 503, 504):
                 last_error = f"Upstream returned {response.status_code}"
                 router.report(int(channel["id"]), response.status_code, round((time.perf_counter() - started) * 1000))
@@ -429,8 +460,12 @@ async def completions(request: Request, key: dict[str, Any] = Depends(virtual_ke
                 })
                 await response.aclose()
                 await client.aclose()
+                try:
+                    err_content = json.loads(detail) if detail else {"error": {"message": "Upstream error"}}
+                except json.JSONDecodeError:
+                    err_content = {"error": {"message": detail.decode("utf-8", "ignore")[:500] or "Upstream error"}}
                 return JSONResponse(
-                    content=json.loads(detail or b'{"error":{"message":"Upstream error"}}'),
+                    content=err_content,
                     status_code=response.status_code,
                 )
 
@@ -490,46 +525,59 @@ async def completions(request: Request, key: dict[str, Any] = Depends(virtual_ke
             return JSONResponse(result)
         except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
             last_error = str(exc)
-            try:
-                await response.aclose()
-                await client.aclose()
-            except Exception:
-                pass
+            router.report(int(channel["id"]), 502, round((time.perf_counter() - started) * 1000))
+            if response is not None:
+                try:
+                    await response.aclose()
+                except Exception:
+                    pass
+            if client is not None:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
             continue
         except (json.JSONDecodeError, ValueError) as exc:
             last_error = str(exc)
+            if response is not None:
+                try:
+                    await response.aclose()
+                except Exception:
+                    pass
+            if client is not None:
+                try:
+                    await client.aclose()
+                except Exception:
+                    pass
             continue
     return error(last_error, 503)
 
 
 @app.get("/admin/api/channels", dependencies=[Depends(admin)])
 async def admin_channels():
-    out = []
-    for ch in await list_entities("channels"):
-        item = dict(ch)
-        k = str(item.get("api_key", ""))
-        item["api_key_masked"] = (k[:10] + "..." + k[-4:]) if len(k) > 16 else ("***" if k else "")
-        item.pop("api_key", None)
-        out.append(item)
-    return out
+    return [_mask_channel(ch) for ch in await list_entities("channels")]
 
 
 @app.post("/admin/api/channels", dependencies=[Depends(admin)])
 async def admin_create_channel(body: ChannelBody):
     data = body.model_dump(exclude_none=True)
+    if not data.get("name") or not data.get("base_url"):
+        raise HTTPException(400, detail="name and base_url are required")
     settings = store.get_settings()
-    if data.get("base_url"):
-        try:
-            data["base_url"] = validate_upstream_url(data["base_url"], bool(settings.get("ssrf_protection", True)))
-        except ValueError as exc:
-            raise HTTPException(400, detail=str(exc))
-    return as_dict(await create_entity("channels", data))
+    try:
+        data["base_url"] = validate_upstream_url(data["base_url"], bool(settings.get("ssrf_protection", True)))
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc))
+    try:
+        return _mask_channel(as_dict(await create_entity("channels", data)))
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(409, detail=f"Channel conflict: {exc}")
 
 
 @app.put("/admin/api/channels/{ident}", dependencies=[Depends(admin)])
 @app.patch("/admin/api/channels/{ident}", dependencies=[Depends(admin)])
 async def admin_update_channel(ident: str, body: ChannelBody):
-    data = body.model_dump(exclude_none=True)
+    data = body.model_dump(exclude_unset=True, exclude_none=True)
     if not data.get("api_key"):
         data.pop("api_key", None)
     settings = store.get_settings()
@@ -538,20 +586,41 @@ async def admin_update_channel(ident: str, body: ChannelBody):
             data["base_url"] = validate_upstream_url(data["base_url"], bool(settings.get("ssrf_protection", True)))
         except ValueError as exc:
             raise HTTPException(400, detail=str(exc))
-    return as_dict(await update_entity("channels", ident, data))
+    try:
+        updated = await update_entity("channels", ident, data)
+    except ValueError:
+        raise HTTPException(400, detail="Invalid channel ID")
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(409, detail=f"Channel conflict: {exc}")
+    if not updated:
+        raise HTTPException(404, detail="Channel not found")
+    return _mask_channel(as_dict(updated))
 
 
 @app.delete("/admin/api/channels/{ident}", dependencies=[Depends(admin)])
 async def admin_delete_channel(ident: str):
-    await delete_entity("channels", ident)
+    try:
+        deleted = await delete_entity("channels", ident)
+    except ValueError:
+        raise HTTPException(400, detail="Invalid channel ID")
+    if not deleted:
+        raise HTTPException(404, detail="Channel not found")
     return {"deleted": True}
 
 
 @app.post("/admin/api/channels/{ident}/probe", dependencies=[Depends(admin)])
 async def admin_probe_channel(ident: str):
-    channel = await get_entity("channels", ident)
+    try:
+        channel = await get_entity("channels", ident)
+    except ValueError:
+        raise HTTPException(400, detail="Invalid channel ID")
     if not channel:
         raise HTTPException(404, "Channel not found")
+    settings = store.get_settings()
+    try:
+        validate_upstream_url(channel_url(channel), bool(settings.get("ssrf_protection", True)))
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc))
     return await probe_channel(channel)
 
 
@@ -590,14 +659,7 @@ async def admin_delete_alias(ident: str):
 
 @app.get("/admin/api/keys", dependencies=[Depends(admin)])
 async def admin_keys():
-    result = []
-    for item in store.enrich_keys(await list_entities("keys")):
-        clean = dict(item)
-        clean.pop("token", None)
-        clean.pop("plaintext", None)
-        clean.pop("key_hash", None)
-        result.append(clean)
-    return result
+    return [_sanitize_key(item) for item in store.enrich_keys(await list_entities("keys"))]
 
 
 @app.post("/admin/api/keys", dependencies=[Depends(admin)])
@@ -605,7 +667,10 @@ async def admin_create_key(body: KeyBody):
     token = "sk-prism-" + secrets.token_urlsafe(32)
     data = body.model_dump(exclude_none=True)
     data["token"] = token
-    created = as_dict(await create_entity("keys", data))
+    try:
+        created = _sanitize_key(as_dict(await create_entity("keys", data)))
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(409, detail=f"Key conflict: {exc}")
     created["key"] = token
     created["token"] = token
     return created
@@ -614,12 +679,25 @@ async def admin_create_key(body: KeyBody):
 @app.put("/admin/api/keys/{ident}", dependencies=[Depends(admin)])
 @app.patch("/admin/api/keys/{ident}", dependencies=[Depends(admin)])
 async def admin_update_key(ident: str, body: KeyBody):
-    return as_dict(await update_entity("keys", ident, body.model_dump(exclude_none=True)))
+    try:
+        updated = await update_entity("keys", ident, body.model_dump(exclude_unset=True, exclude_none=True))
+    except ValueError:
+        raise HTTPException(400, detail="Invalid key ID")
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(409, detail=f"Key conflict: {exc}")
+    if not updated:
+        raise HTTPException(404, detail="Key not found")
+    return _sanitize_key(as_dict(updated))
 
 
 @app.delete("/admin/api/keys/{ident}", dependencies=[Depends(admin)])
 async def admin_delete_key(ident: str):
-    await delete_entity("keys", ident)
+    try:
+        deleted = await delete_entity("keys", ident)
+    except ValueError:
+        raise HTTPException(400, detail="Invalid key ID")
+    if not deleted:
+        raise HTTPException(404, detail="Key not found")
     return {"deleted": True}
 
 

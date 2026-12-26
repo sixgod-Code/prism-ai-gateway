@@ -146,6 +146,20 @@ def compute_cost_usd(
     )
 
 
+def _is_blocked_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return (
+        (not addr.is_global)
+        or addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_reserved
+        or addr.is_multicast
+        or addr.is_unspecified
+    )
+
+
 def validate_upstream_url(value: str, ssrf_protection: bool = True) -> str:
     raw = str(value or "").strip()
     if not raw or any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw):
@@ -157,24 +171,43 @@ def validate_upstream_url(value: str, ssrf_protection: bool = True) -> str:
         raise ValueError("Invalid URL host or forbidden userinfo")
     if parsed.fragment:
         raise ValueError("URL fragments are not allowed")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
     if ssrf_protection:
         host = parsed.hostname.rstrip(".").lower()
-        if host in ("localhost", "metadata.google.internal") or host.endswith(".local"):
+        if (
+            host in ("localhost", "metadata.google.internal")
+            or host.endswith(".localhost")
+            or host.endswith(".local")
+            or host.endswith(".internal")
+        ):
             raise ValueError(f"Blocked private/local host under SSRF protection: {host}")
         try:
-            infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-            for info in infos:
-                addr = ipaddress.ip_address(info[4][0])
-                if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved or addr.is_multicast or addr.is_unspecified:
-                    raise ValueError(f"Blocked private IP {addr} under SSRF protection")
-        except socket.gaierror:
-            pass
+            direct_ip = ipaddress.ip_address(host.split("%", 1)[0])
+        except ValueError:
+            direct_ip = None
+        if direct_ip is not None:
+            if _is_blocked_ip(direct_ip):
+                raise ValueError(f"Blocked private IP {direct_ip} under SSRF protection")
+        else:
+            try:
+                infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+                for info in infos:
+                    addr = ipaddress.ip_address(info[4][0].split("%", 1)[0])
+                    if _is_blocked_ip(addr):
+                        raise ValueError(f"Blocked private IP {addr} under SSRF protection")
+            except socket.gaierror:
+                pass
     return raw.rstrip("/")
 
 
 class GatewayStore:
     def __init__(self, db_path: str = None):
-        db_path = db_path or os.getenv("PRISM_DB_PATH", "/opt/prism-ai-gateway/data/prism.db")
+        default_db = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "data",
+            "prism.db",
+        )
+        db_path = db_path or os.getenv("PRISM_DB_PATH") or default_db
         self.db_path = db_path
         init_db(db_path)
         self._lock = threading.RLock()
@@ -218,7 +251,7 @@ class GatewayStore:
             "provider_type": fields.get("provider_type", "openai"),
             "models_json": _json_dump(models),
             "priority": int(fields.get("priority", 100)),
-            "weight": int(fields.get("weight", 1)),
+            "weight": max(1, int(fields.get("weight", 1))),
             "max_concurrency": max(1, int(fields.get("max_concurrency", 8))),
             "input_price_per_1m": float(fields.get("input_price_per_1m", 0)),
             "output_price_per_1m": float(fields.get("output_price_per_1m", 0)),
@@ -269,6 +302,10 @@ class GatewayStore:
             updates["models_json"] = _json_dump(fields["models_json"])
         if "max_concurrency" in updates:
             updates["max_concurrency"] = max(1, int(updates["max_concurrency"]))
+        if "weight" in updates:
+            updates["weight"] = max(1, int(updates["weight"]))
+        if "enabled" in updates:
+            updates["enabled"] = int(bool(updates["enabled"]))
         if not updates:
             return self.get_channel(channel_id)
         assignments = ", ".join(f"{key} = ?" for key in updates)
@@ -288,7 +325,7 @@ class GatewayStore:
         return self.update_channel(
             int(channel_id),
             last_status="ok" if result.get("ok") else f"http_{result.get('status_code', 'err')}",
-            last_latency_ms=float(result.get("latency_ms", 0)),
+            last_latency_ms=max(0, int(round(float(result.get("latency_ms", 0) or 0)))),
         )
 
     def create_alias(self, data: Optional[dict[str, Any]] = None, **fields: Any) -> dict[str, Any]:
@@ -467,6 +504,8 @@ class GatewayStore:
             updates["allowed_models_json"] = _json_dump(fields["allowed_models"])
         if "allowed_models_json" in fields:
             updates["allowed_models_json"] = _json_dump(fields["allowed_models_json"])
+        if "enabled" in updates:
+            updates["enabled"] = int(bool(updates["enabled"]))
         if not updates:
             with self.connection() as db:
                 return self._row(
@@ -489,25 +528,39 @@ class GatewayStore:
             return cursor.rowcount > 0
 
     def spend(self, virtual_key_id: Optional[int], start_ts: float, end_ts: Optional[float] = None) -> float:
-        end_ts = end_ts or _now()
         with self.connection() as db:
-            row = db.execute(
-                """
-                SELECT COALESCE(SUM(cost_usd), 0) AS total
-                FROM request_logs
-                WHERE virtual_key_id = ? AND ts >= ? AND ts < ?
-                """,
-                (virtual_key_id, start_ts, end_ts),
-            ).fetchone()
+            if end_ts is None:
+                row = db.execute(
+                    """
+                    SELECT COALESCE(SUM(cost_usd), 0) AS total
+                    FROM request_logs
+                    WHERE virtual_key_id = ? AND ts >= ?
+                    """,
+                    (virtual_key_id, start_ts),
+                ).fetchone()
+            else:
+                row = db.execute(
+                    """
+                    SELECT COALESCE(SUM(cost_usd), 0) AS total
+                    FROM request_logs
+                    WHERE virtual_key_id = ? AND ts >= ? AND ts < ?
+                    """,
+                    (virtual_key_id, start_ts, end_ts),
+                ).fetchone()
             return float(row["total"])
 
     def global_spend(self, start_ts: float, end_ts: Optional[float] = None) -> float:
-        end_ts = end_ts or _now()
         with self.connection() as db:
-            row = db.execute(
-                "SELECT COALESCE(SUM(cost_usd), 0) AS total FROM request_logs WHERE ts >= ? AND ts < ?",
-                (start_ts, end_ts),
-            ).fetchone()
+            if end_ts is None:
+                row = db.execute(
+                    "SELECT COALESCE(SUM(cost_usd), 0) AS total FROM request_logs WHERE ts >= ?",
+                    (start_ts,),
+                ).fetchone()
+            else:
+                row = db.execute(
+                    "SELECT COALESCE(SUM(cost_usd), 0) AS total FROM request_logs WHERE ts >= ? AND ts < ?",
+                    (start_ts, end_ts),
+                ).fetchone()
             return float(row["total"])
 
     def get_logs(self, limit: int = 100, model: str = "", status: str = "", channel_id: Optional[int] = None) -> list[dict[str, Any]]:
@@ -878,6 +931,7 @@ class SmartRouter:
     def candidates(self, requested_model: str, _channels: Any = None) -> list[tuple[dict[str, Any], str]]:
         alias = self.store.get_alias(requested_model)
         models = _json_load(alias["target_models_json"], []) if alias and alias["enabled"] else [requested_model]
+        model_rank = {str(m): idx for idx, m in enumerate(models)}
         now = _now()
         candidates = []
         for channel in self.store.list_channels(enabled_only=True):
@@ -890,6 +944,7 @@ class SmartRouter:
         candidates.sort(
             key=lambda item: (
                 0 if item[0]["last_status"] in {"ok", "200", "success"} else 1,
+                model_rank.get(item[1], 999),
                 int(item[0]["priority"]),
                 -int(item[0]["weight"]),
                 int(item[0]["fail_count"]),
@@ -936,12 +991,12 @@ class SmartRouter:
 class BudgetGuard:
     def __init__(self, store: GatewayStore, global_daily_cap_usd: Optional[float] = None):
         self.store = store
-        configured = os.getenv("PRISM_GLOBAL_DAILY_CAP_USD", "")
-        self.global_daily_cap_usd = (
-            float(global_daily_cap_usd)
-            if global_daily_cap_usd is not None
-            else (float(configured) if configured.strip() else 0.0)
-        )
+        if global_daily_cap_usd is not None:
+            self.global_daily_cap_usd = float(global_daily_cap_usd)
+        else:
+            self.global_daily_cap_usd = float(
+                store.get_settings().get("global_daily_cap_usd", 0.0) or 0.0
+            )
         self._rpm: dict[int, deque[float]] = defaultdict(deque)
         self._lock = threading.RLock()
 

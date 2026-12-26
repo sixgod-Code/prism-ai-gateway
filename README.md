@@ -1,89 +1,81 @@
-## `requirements.txt`
+# Prism AI Gateway v2.0
 
-```text
-fastapi
-uvicorn[standard]
-httpx
-pydantic
+[![CI](https://github.com/sixgod-Code/prism-ai-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/sixgod-Code/prism-ai-gateway/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/)
+
+A lightweight, self-hosted, OpenAI-compatible AI API gateway with **plain USD budgets**, **automatic 429/502 failover**, **SSRF protection**, and a **bilingual glassmorphism admin console** — built to run smoothly on a $0–$5 VPS or HomeLab (256 MB RAM).
+
+> [中文文档请向下滚动 / Scroll down for Chinese documentation](#prism-ai-gateway-v20中文)
+
+---
+
+## Features
+
+- **Bilingual Admin Console (Default Chinese + English Toggle):** Built-in light glassmorphism & dark mode UI at `/` with no separate frontend build step.
+- **Real-Time Chart.js Analytics:** Model distribution donut chart, input/output token & success-rate trend lines (24h / 7d / 30d / all-time, hourly or daily granularity), average & P95 latency, and live channel health table.
+- **Built-In Chat Playground:** Test any model or failover alias directly in the browser and inspect routed channel, actual model, latency, token usage, and USD cost per message.
+- **6 Provider Presets:** One-click templates for DbitToken, OpenAI, DeepSeek, OpenRouter, SiliconFlow, and Local Ollama, plus custom OpenAI / Anthropic-compat / Gemini-compat channels.
+- **Smart Routing & 429/502 Failover:** Route by channel priority, weight, concurrency limit, and ordered model alias chains (e.g. `smart-default`). Channels returning HTTP `429/502/503/504` or network errors enter escalating cooldown (`30s → 60s → 180s`) and fail over automatically.
+- **Plain USD Budgets & Virtual Keys (`sk-prism-...`):** Issue virtual API keys stored as SHA-256 hashes (never plaintext) with per-key daily/monthly USD caps, global daily cap, RPM rate limiting, and per-key model allowlists.
+- **CSV Billing & Audit Export:** Filter request logs by model, status, or channel and export billing records to CSV (`/admin/api/export/logs.csv`).
+- **SSRF Protection:** Blocks loopback, private RFC1918/CGNAT ranges, IPv6-mapped private IPs, cloud metadata (`169.254.169.254`, `metadata.google.internal`), `.local`/`.internal`, non-HTTP(S) schemes, and DNS rebinding — toggleable in Settings when connecting to local Ollama.
+- **Full OpenAI Compatibility & SSE Streaming:** Drop-in `/v1/models` and `/v1/chat/completions` (streaming & non-streaming) for Cursor, Cherry Studio, OpenClaw, and any OpenAI SDK.
+
+---
+
+## Quick Start (Docker Compose)
+
+Requirements: Docker Engine and Docker Compose plugin.
+
+```sh
+git clone https://github.com/sixgod-Code/prism-ai-gateway.git
+cd prism-ai-gateway
+
+cp .env.example .env
 ```
 
-## `Dockerfile`
-
-```dockerfile
-FROM python:3.12-slim
-
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
-
-WORKDIR /app
-
-RUN addgroup --system prism \
-    && adduser --system --ingroup prism --home /app prism
-
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
-COPY --chown=prism:prism . .
-
-RUN mkdir -p /app/data \
-    && chown -R prism:prism /app
-
-USER prism
-
-EXPOSE 8088
-
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8088/health', timeout=3).read()" || exit 1
-
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8088"]
-```
-
-## `docker-compose.yml`
-
-```yaml
-services:
-  prism:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    restart: unless-stopped
-    env_file:
-      - .env
-    ports:
-      - "127.0.0.1:8088:8088"
-    mem_limit: 256m
-    volumes:
-      - ./data:/app/data
-    healthcheck:
-      test:
-        - CMD
-        - python
-        - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8088/health', timeout=3).read()"
-      interval: 30s
-      timeout: 5s
-      start_period: 10s
-      retries: 3
-```
-
-## `.env.example`
+Edit `.env` and set a strong random `PRISM_ADMIN_TOKEN`:
 
 ```dotenv
-# Copy to .env and set a long, private value before starting Prism.
-PRISM_SECRET_KEY=replace-with-a-long-random-secret
-
-# Prism's SQLite database should live on the mounted data volume.
-DATABASE_URL=sqlite:////app/data/prism.db
-
-# Add provider credentials and configuration required by your Prism setup.
-# OPENAI_API_KEY=
-# ANTHROPIC_API_KEY=
+PRISM_ADMIN_TOKEN=change-me-to-a-long-random-token
+PRISM_DB_PATH=/app/data/prism.db
+PRISM_GLOBAL_DAILY_CAP_USD=20.0
+PRISM_HEALTH_INTERVAL_SEC=300
 ```
 
-## `Caddyfile.example`
+Start the gateway:
 
-Replace `prism.example.com` with a DNS name pointing at this server. Caddy obtains and renews HTTPS certificates automatically.
+```sh
+docker compose up -d --build
+```
+
+Verify the health endpoint:
+
+```sh
+curl -fsS http://127.0.0.1:8088/health
+```
+
+Open `http://127.0.0.1:8088` (or your reverse-proxied HTTPS domain) and sign in with `PRISM_ADMIN_TOKEN`.
+
+> **Network binding:** `docker-compose.yml` binds port `8088` exclusively to `127.0.0.1` so the gateway is never exposed directly to the public internet without TLS.
+
+---
+
+## Environment Variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `PRISM_ADMIN_TOKEN` | *(empty — admin API locked)* | Secret bearer / `X-Admin-Token` required to access the web console and `/admin/api/*`. |
+| `PRISM_DB_PATH` | `./data/prism.db` (`/app/data/prism.db` in Docker) | SQLite database file path (WAL mode enabled). |
+| `PRISM_GLOBAL_DAILY_CAP_USD` | `0` (`20.0` in `.env.example`) | Default global UTC daily USD spending circuit breaker (`0` = unlimited; can also be updated live in Settings). |
+| `PRISM_HEALTH_INTERVAL_SEC` | `300` | Background upstream channel health probe interval in seconds (minimum `10`). |
+
+---
+
+## HTTPS with Caddy
+
+Copy `Caddyfile.example` into your Caddy configuration and replace `prism.example.com` with your domain:
 
 ```caddyfile
 prism.example.com {
@@ -104,248 +96,80 @@ prism.example.com {
 }
 ```
 
-## `tests/test_gateway.py`
+---
 
-The tests below use a small, explicit public contract: `app.main` exports `app`, `SmartRouter`, `BudgetGuard`, and `hash_virtual_key`. Adjust the imports or constructor arguments if the repository exposes these components under different names.
+## Calling the Gateway
+
+Create a virtual key (`sk-prism-...`) in **API Keys**, then point any OpenAI client to `https://prism.example.com/v1`:
 
 ```python
-import hashlib
-import time
-import unittest
-from unittest.mock import AsyncMock, patch
+from openai import OpenAI
 
-import httpx
+client = OpenAI(
+    base_url="http://127.0.0.1:8088/v1",
+    api_key="sk-prism-YOUR_VIRTUAL_KEY",
+)
 
-from app.main import BudgetGuard, SmartRouter, app, hash_virtual_key
-
-
-class SmartRouterTests(unittest.IsolatedAsyncioTestCase):
-    async def test_fails_over_on_429_and_502(self):
-        """
-        Contract: route(model, payload) tries configured providers in order.
-        A failed provider is skipped and the next provider is attempted.
-        """
-        router = SmartRouter(
-            providers=[
-                {"name": "primary", "base_url": "https://primary.invalid"},
-                {"name": "backup", "base_url": "https://backup.invalid"},
-            ],
-            cooldown_seconds=30,
-        )
-
-        responses = [
-            httpx.Response(429, request=httpx.Request("POST", "https://primary.invalid")),
-            httpx.Response(200, json={"id": "backup-result"},
-                           request=httpx.Request("POST", "https://backup.invalid")),
-        ]
-
-        with patch.object(router, "_send", new=AsyncMock(side_effect=responses)) as send:
-            result = await router.route("test-model", {"messages": []})
-
-        self.assertEqual(result.status_code, 200)
-        self.assertEqual(result.json()["id"], "backup-result")
-        self.assertEqual(send.await_count, 2)
-
-        # A 502 response also causes failover to the next configured provider.
-        router = SmartRouter(
-            providers=[
-                {"name": "primary", "base_url": "https://primary.invalid"},
-                {"name": "backup", "base_url": "https://backup.invalid"},
-            ],
-            cooldown_seconds=30,
-        )
-        responses = [
-            httpx.Response(502, request=httpx.Request("POST", "https://primary.invalid")),
-            httpx.Response(200, json={"id": "backup-result"},
-                           request=httpx.Request("POST", "https://backup.invalid")),
-        ]
-
-        with patch.object(router, "_send", new=AsyncMock(side_effect=responses)) as send:
-            result = await router.route("test-model", {"messages": []})
-
-        self.assertEqual(result.status_code, 200)
-        self.assertEqual(send.await_count, 2)
-
-    async def test_provider_becomes_eligible_after_cooldown(self):
-        """
-        Contract: failed providers are temporarily cooled down; after expiry
-        they can be selected again.
-        """
-        router = SmartRouter(
-            providers=[
-                {"name": "primary", "base_url": "https://primary.invalid"},
-                {"name": "backup", "base_url": "https://backup.invalid"},
-            ],
-            cooldown_seconds=10,
-        )
-
-        now = time.monotonic()
-        router._cooldowns["primary"] = now + 10
-
-        eligible = router._eligible_providers(now=now)
-        self.assertNotIn("primary", [provider["name"] for provider in eligible])
-
-        eligible_after_expiry = router._eligible_providers(now=now + 11)
-        self.assertIn("primary", [provider["name"] for provider in eligible_after_expiry])
-
-
-class BudgetGuardTests(unittest.TestCase):
-    def test_enforces_daily_usd_cap(self):
-        """
-        Contract: allow_spend(amount_usd) reserves/records spend and raises
-        when the UTC daily cap would be exceeded.
-        """
-        guard = BudgetGuard(daily_cap_usd=1.00)
-
-        guard.allow_spend(0.60)
-        with self.assertRaises(Exception):
-            guard.allow_spend(0.41)
-
-        # Spending exactly up to the cap remains allowed.
-        exact_cap = BudgetGuard(daily_cap_usd=1.00)
-        exact_cap.allow_spend(1.00)
-
-
-class VirtualKeyTests(unittest.TestCase):
-    def test_virtual_key_is_hashed_not_stored_as_plaintext(self):
-        key = "prism_test_virtual_key_123"
-        digest = hash_virtual_key(key)
-
-        self.assertIsInstance(digest, str)
-        self.assertNotEqual(digest, key)
-        self.assertEqual(digest, hash_virtual_key(key))
-        self.assertEqual(digest, hashlib.sha256(key.encode("utf-8")).hexdigest())
-
-
-class ChatCompletionStreamingTests(unittest.IsolatedAsyncioTestCase):
-    async def test_chat_completions_streaming_response(self):
-        """
-        Contract: /v1/chat/completions accepts OpenAI-compatible streaming
-        requests and relays SSE chunks without converting them to JSON.
-        """
-        upstream_body = (
-            b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
-            b'data: [DONE]\n\n'
-        )
-
-        async def mock_send(*args, **kwargs):
-            request = httpx.Request("POST", "https://provider.invalid/v1/chat/completions")
-            return httpx.Response(
-                200,
-                headers={"content-type": "text/event-stream"},
-                content=upstream_body,
-                request=request,
-            )
-
-        transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            with patch("app.main.httpx.AsyncClient.post", new=AsyncMock(side_effect=mock_send)):
-                response = await client.post(
-                    "/v1/chat/completions",
-                    json={
-                        "model": "test-model",
-                        "messages": [{"role": "user", "content": "hello"}],
-                        "stream": True,
-                    },
-                )
-
-        self.assertEqual(response.status_code, 200)
-        self.assertIn("text/event-stream", response.headers.get("content-type", ""))
-        self.assertIn(b"data: [DONE]", response.content)
-        self.assertIn(b'"content":"hello"', response.content)
-
-
-if __name__ == "__main__":
-    unittest.main()
+resp = client.chat.completions.create(
+    model="smart-default",
+    messages=[{"role": "user", "content": "Hello from Prism!"}],
+)
+print(resp.choices[0].message.content)
 ```
-
-## `README.md`
-
-```markdown
-# Prism AI Gateway
-
-A small, self-hosted gateway for AI APIs. Prism replaces messy legacy relays with **plain USD budgets**, **automatic provider failover**, and a **one-command deployment** you can run on a $0–$5 VPS or a HomeLab.
-
-Prism is designed to sit between your apps and AI providers. Keep your applications pointed at one OpenAI-compatible endpoint while you manage provider access and spending in one place.
-
-## Why Prism?
-
-- **Clear budgets:** Think in USD, with a daily cap instead of opaque relay credits.
-- **Automatic failover:** Keep requests moving when a provider is rate-limited or unavailable.
-- **Self-hosted:** Run the gateway on infrastructure you control.
-- **Low overhead:** A modest VPS or HomeLab machine is enough for a lightweight gateway.
-
-## Quick start
-
-Requirements: Docker Engine and the Docker Compose plugin.
-
-```sh
-git clone https://github.com/sixgod-Code/prism-ai-gateway.git
-cd prism-ai-gateway
-
-cp .env.example .env
-```
-
-Edit `.env` and set a unique `PRISM_SECRET_KEY`. Add the provider credentials and configuration required by your deployment. Then start Prism:
-
-```sh
-docker compose up -d --build
-```
-
-Check the local health endpoint:
-
-```sh
-curl -fsS http://127.0.0.1:8088/health
-```
-
-The container port is **bound only to `127.0.0.1`**. It is not exposed directly to the public internet. Put Caddy or another trusted reverse proxy in front of it when you need remote access.
-
-## HTTPS with Caddy
-
-Copy `Caddyfile.example` to your Caddy configuration, replace `prism.example.com` with your DNS name, and configure Caddy to load it. Ensure the hostname resolves to your server and ports 80 and 443 are reachable.
-
-The example includes security headers and disables reverse-proxy buffering for Server-Sent Events with `flush_interval -1`, so streamed output is forwarded without Caddy’s normal flush delay.
-
-## Persistent data
-
-SQLite data is stored in `./data` on the host and mounted at `/app/data` in the container. Back up this directory using your normal host backup process.
-
-## Run tests
-
-From the repository root, with the project dependencies and `pytest` installed:
-
-```sh
-python -m pytest -q
-```
-
-The gateway tests cover provider failover on HTTP 429 and 502, cooldown expiry, daily USD budget enforcement, virtual-key hashing, and streaming chat completions.
-
-## Security notes
-
-- Keep `.env` private; do not commit it.
-- Use a long, random `PRISM_SECRET_KEY`.
-- Keep port 8088 behind a trusted reverse proxy or private network.
-- Back up `./data` and protect backups like credentials.
-- Configure provider keys and access controls according to your deployment requirements.
 
 ---
 
-# Prism AI Gateway（中文）
+## Local Development & Running Tests
 
-一个轻量、可自行托管的 AI API 网关。Prism 用**清晰的美元预算**、**自动故障切换**和**一条命令即可启动的部署方式**，替代混乱的旧式中转服务。它适合运行在 $0–$5 的 VPS 或 HomeLab 上。
+Install dependencies and run syntax checks + the full `unittest` suite:
 
-Prism 位于应用与 AI 服务商之间。应用只需连接一个兼容 OpenAI 的接口，服务商接入与预算管理则集中在网关侧完成。
+```sh
+pip install -r requirements.txt
+python -m py_compile app/core.py app/main.py tests/test_gateway.py
+python -m unittest discover -s tests -v
+```
 
-## 为什么使用 Prism？
+Run locally with Uvicorn:
 
-- **预算清晰：** 直接以美元设置每日上限，不依赖难以理解的中转积分。
-- **自动切换：** 服务商限流或不可用时，自动尝试其他服务商。
-- **自行托管：** 在自己控制的服务器或 HomeLab 上运行。
-- **资源占用低：** 小型 VPS 或家用设备即可运行轻量网关。
+```sh
+export PRISM_ADMIN_TOKEN="dev-local-token"
+export PRISM_DB_PATH="./data/prism.db"
+uvicorn app.main:app --host 127.0.0.1 --port 8088 --reload
+```
 
-## 快速启动
+The test suite covers `GatewayStore` CRUD/logs/spend/analytics, `SmartRouter` priority/weight/aliases/429/502 cooldown & failover, `BudgetGuard` daily/monthly/global USD caps + RPM + model allowlists, deterministic offline `validate_upstream_url` SSRF checks, `compute_cost_usd`, and full async FastAPI endpoint tests (including SSE streaming and CSV export).
 
-需要安装 Docker Engine 和 Docker Compose 插件。
+---
+
+## Security Notes
+
+- Never commit `.env` or `./data/*.db` (both are gitignored).
+- Use a long, high-entropy `PRISM_ADMIN_TOKEN`.
+- Virtual keys are hashed with SHA-256 and displayed only once at creation time; upstream channel keys are masked in admin API responses.
+- Keep port `8088` behind Caddy or another trusted TLS reverse proxy.
+- Leave SSRF protection enabled unless you explicitly need to reach a local Ollama instance on `127.0.0.1`.
+
+---
+
+# Prism AI Gateway v2.0（中文）
+
+一款轻量、可自建、完全兼容 OpenAI 协议的 AI API 统一中转网关。内置**纯美元预算熔断**、**429/502 自动容灾切换**、**SSRF 安全防护**以及**中英双语毛玻璃控制台**，在 $0–$5 小内存 VPS（256 MB 内存上限）或 HomeLab 上即可稳定运行。
+
+## 核心特性
+
+- **中英双语现代控制台：** 默认中文界面，支持一键切换英文，内置**浅色毛玻璃 / 深色模式**切换，开箱即用无需前端构建。
+- **Chart.js 实时可视化分析：** 模型消耗环形分布图、输入/输出 Token 与成功率双轴趋势图（支持 24 小时 / 7 天 / 30 天 / 全部历史，按小时或按天聚合）、平均与 P95 延迟统计以及上游通道健康面板。
+- **内置在线对话测试台（Playground）：** 直接在网页选择模型或容灾别名发消息，实时查看命中渠道、实际模型、响应延迟、Token 消耗与美元花费。
+- **6 大供应商一键模板：** 内置 DbitToken、OpenAI 官方、DeepSeek、OpenRouter、硅基流动（SiliconFlow）与本机 Ollama 快速预设，支持 OpenAI / Anthropic 兼容 / Gemini 兼容协议。
+- **智能路由与 429/502 自动容灾：** 支持按渠道优先级、权重、并发上限及模型别名回退链路（如 `smart-default`）自动调度；遇到 `429/502/503/504` 或网络异常自动触发阶梯冷却（`30s → 60s → 180s`）并无缝切换备用通道。
+- **纯美元预算与虚拟令牌（`sk-prism-...`）：** 虚拟 Key 使用 SHA-256 哈希存储（绝不明文落库），支持单 Key 日/月美元上限、全局每日总上限、RPM 每分钟限流与模型白名单，永不泄露上游真实 Key。
+- **CSV 账单导出与日志审计：** 支持按模型、状态与渠道筛选调用记录，一键导出完整 CSV 账单（`/admin/api/export/logs.csv`）。
+- **SSRF 安全防护：** 默认拦截私网 IP、回环地址、CGNAT 网段、IPv6 映射内网地址、云元数据地址（`169.254.169.254`、`metadata.google.internal`）、`.local`/`.internal` 与非 HTTP(S) 协议；接入本机 Ollama 时可在「接入与设置」中按需关闭。
+- **OpenAI 协议与 SSE 流式兼容：** 无缝接入 Cursor、Cherry Studio、OpenClaw 及任意 OpenAI SDK。
+
+## 快速部署（Docker Compose）
+
+环境要求：已安装 Docker Engine 与 Docker Compose 插件。
 
 ```sh
 git clone https://github.com/sixgod-Code/prism-ai-gateway.git
@@ -354,45 +178,55 @@ cd prism-ai-gateway
 cp .env.example .env
 ```
 
-编辑 `.env`，设置唯一且足够随机的 `PRISM_SECRET_KEY`，并按部署需要添加服务商凭据与配置。然后启动：
+编辑 `.env`，设置高强度随机 `PRISM_ADMIN_TOKEN`：
+
+```dotenv
+PRISM_ADMIN_TOKEN=change-me-to-a-long-random-token
+PRISM_DB_PATH=/app/data/prism.db
+PRISM_GLOBAL_DAILY_CAP_USD=20.0
+PRISM_HEALTH_INTERVAL_SEC=300
+```
+
+一键构建并启动：
 
 ```sh
 docker compose up -d --build
 ```
 
-检查本机健康接口：
+验证健康检查接口：
 
 ```sh
 curl -fsS http://127.0.0.1:8088/health
 ```
 
-容器端口**仅绑定到 `127.0.0.1`**，不会直接暴露到公网。需要远程访问时，请在前面配置 Caddy 或其他可信反向代理。
+> **安全端口绑定：** `docker-compose.yml` 默认仅绑定 `127.0.0.1:8088`，不会将明文端口暴露到公网。对外提供服务请配合 Caddy 反代自动签发 HTTPS 证书。
 
 ## 使用 Caddy 配置 HTTPS
 
-将 `Caddyfile.example` 复制到 Caddy 配置中，把 `prism.example.com` 替换为自己的域名，并让 Caddy 加载该配置。确保域名解析到服务器，且服务器可通过 80 和 443 端口访问。
+参考 `Caddyfile.example`，将 `prism.example.com` 替换为你的域名即可自动获取与续签 HTTPS 证书；配置中已启用 `flush_interval -1` 以避免反向代理缓冲 SSE 流式输出。
 
-示例配置包含安全响应头，并使用 `flush_interval -1` 关闭 SSE 代理缓冲，避免 Caddy 的常规刷新延迟影响流式输出。
+## 环境变量说明
 
-## 数据持久化
-
-SQLite 数据保存在宿主机的 `./data` 目录，并挂载到容器内的 `/app/data`。请按常规主机备份流程备份此目录。
+| 变量名 | 默认值 | 说明 |
+| --- | --- | --- |
+| `PRISM_ADMIN_TOKEN` | *（空，管理接口拒绝访问）* | 登录控制台及调用 `/admin/api/*` 所需的管理员令牌。 |
+| `PRISM_DB_PATH` | `./data/prism.db`（Docker 中为 `/app/data/prism.db`） | SQLite 数据库文件路径（默认启用 WAL 模式，宿主机持久化在 `./data`）。 |
+| `PRISM_GLOBAL_DAILY_CAP_USD` | `0`（`.env.example` 中为 `20.0`） | 全局 UTC 每日美元花费熔断上限（`0` 表示不限制，也可在控制台设置页实时修改）。 |
+| `PRISM_HEALTH_INTERVAL_SEC` | `300` | 后台定时探活上游渠道的间隔秒数（最小 `10`）。 |
 
 ## 运行测试
 
-在仓库根目录安装项目依赖及 `pytest` 后运行：
+安装依赖后运行语法检查与完整 `unittest` 测试套件：
 
 ```sh
-python -m pytest -q
+pip install -r requirements.txt
+python -m py_compile app/core.py app/main.py tests/test_gateway.py
+python -m unittest discover -s tests -v
 ```
 
-测试覆盖 429/502 错误时的服务商切换、冷却期到期、每日美元预算限制、虚拟密钥哈希以及聊天补全 SSE 流式响应。
+## 安全建议
 
-## 安全提示
-
-- 妥善保管 `.env`，不要提交到版本库。
-- 使用足够长且随机的 `PRISM_SECRET_KEY`。
-- 将 8088 端口限制在可信反向代理或私有网络后。
-- 定期备份 `./data`，并像保护凭据一样保护备份。
-- 根据部署环境配置服务商密钥和访问控制。
-```
+- 切勿提交 `.env` 或 `./data/` 中的数据库文件。
+- 使用足够长且随机的 `PRISM_ADMIN_TOKEN`。
+- 定期备份 `./data` 目录并妥善保管。
+- 生产环境建议始终开启 SSRF 防护，仅在需要连接本机 Ollama 时关闭。

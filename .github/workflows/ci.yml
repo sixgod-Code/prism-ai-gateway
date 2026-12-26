@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Syntax check (py_compile)
+        run: python -m py_compile app/core.py app/main.py tests/test_gateway.py
+
+      - name: Run full unittest suite (including FastAPI & httpx endpoints)
+        env:
+          PRISM_REQUIRE_API_TESTS: "1"
+        run: |
+          python -c "
+          import sys, unittest
+          suite = unittest.defaultTestLoader.discover('tests')
+          runner = unittest.TextTestRunner(verbosity=2)
+          result = runner.run(suite)
+          if not result.wasSuccessful():
+              sys.exit(1)
+          if result.skipped:
+              print(f'ERROR: {len(result.skipped)} test(s) were skipped in CI!', file=sys.stderr)
+              sys.exit(1)
+          if result.testsRun < 24:
+              print(f'ERROR: Expected full suite (>=24 tests including FastAPI endpoints), only ran {result.testsRun}', file=sys.stderr)
+              sys.exit(1)
+          "
